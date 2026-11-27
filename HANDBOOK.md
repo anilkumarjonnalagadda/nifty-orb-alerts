@@ -1,14 +1,16 @@
-# Nifty ORB Alert System — Handbook (V7)
+# Nifty ORB Alert System — Handbook (V9)
 
 Your daily operating manual for the breakout alert + 1-tap order bot running on AWS Lightsail.
 
-> **STATUS — LIVE from Mon 29 Jun 2026.** After validating the strategy end-to-end (the UP/CE
-> monthly setup reproduces ~11.7% net OOS CAGR, Sharpe ~1.7) and fixing the exit to the
-> validated **stepped trailing stop**, the bot is going **LIVE with real money, 1 lot per
-> signal, for a 3-month trial**. `DRY_RUN=False`, `PAPER_TRADE=False`, `PAPER_AUTO_ENTER=False`
-> (you tap each BUY yourself). Goal of week 1: shake out real order-placement issues. Worst-case
-> risk per trade is ~**₹9,750** (1 lot, 30% stop, premium ≤₹500). Weekly/early-cycle signals
-> stay paper-only and are never real money.
+> **STATUS — PAPER mode (since 15 Jul 2026), V9 from 27 Nov 2026.** No real money is used:
+> `PAPER_TRADE=True`, `DRY_RUN=True`. V9 adds two changes found by backtesting:
+> **(1) a trend filter** — call trades only when Nifty is above its 15-day average, and
+> **(2) "days to expiry" now counts trading days** (weekends + NSE holidays skipped), the same
+> way the backtest counts them. Backtest, last 3 years (Nov 2023–Nov 2026, after all costs, 1 lot,
+> ₹1.5L): **without** the trend filter ≈ **1%/year**; **with** it ≈ **10.7%/year**, worst dip 7%.
+> Most of that profit came from a few big days, so paper-trade it before any real money.
+> **Before going live again:** whitelist the VM's IP in the Kite developer console (live orders
+> were rejected on 15 Jul 2026 for this reason).
 
 ---
 
@@ -16,7 +18,9 @@ Your daily operating manual for the breakout alert + 1-tap order bot running on 
 
 Every trading day the bot watches the **Nifty current-month futures** on Zerodha and alerts you on Telegram when price breaks cleanly out of the **first 15-minute range** (the "ORB"). A qualifying breakout arrives with a **one-tap BUY button** for an ITM-1 option. You tap to enter; **the bot exits on its own** (a −30% stop that *ratchets up in 15% steps* to lock gains as the trade rises — "let winners run" — or the end-of-day square-off). It only trades real money once you set `PAPER_TRADE=False` and `DRY_RUN=False`.
 
-**New in V7 — you only trade the last ~2 weeks of the monthly cycle.** The bot now picks the option *expiry* by how close the monthly expiry is: in the **last 15 days** before monthly expiry it offers an **actionable MONTHLY** call (the trades you take); earlier in the cycle it offers a **weekly** call tagged **TRACKING ONLY** — recorded as paper to measure performance, with no button and no real money. See "Which option you'll be offered" below.
+**New in V9 — trend filter.** A call (UP) alert only appears when Nifty is **above its 15-day average** (the average of the last 15 daily closing prices, up to yesterday). In a falling market the bot simply stays quiet on calls. The 9:30 "Trend filter" message each morning tells you whether calls are allowed today.
+
+**Since V7 — you only trade the last ~3 weeks of the monthly cycle.** The bot picks the option *expiry* by how close the monthly expiry is: in the **last 15 trading days** before monthly expiry it offers an **actionable MONTHLY** call (the trades you take); earlier in the cycle it offers a **weekly** call tagged **TRACKING ONLY** — recorded as paper to measure performance, with no button and no real money. See "Which option you'll be offered" below.
 
 **Who does what:**
 - **You do:** the morning Kite login, and one button tap for each trade you choose to take.
@@ -38,6 +42,7 @@ gate|Volume > 1.2x the 20-candle average?
 gate|Right side of VWAP? (above for UP, below for DOWN)
 gate|Cleared the value area? (close above VAH for UP / below VAL for DOWN)
 gate|UP: support-put OI rising since 9:30? / DOWN: resistance-call OI rising since 9:30?
+gate|UP only: Nifty above its 15-day average? (trend filter)
 gate|Still armed? (max 2 fires per direction per day)
 process|SIGNAL — pick ITM-1 option (CE for UP, PE for DOWN)
 gate|Spread <=5% and premium <=Rs.500?
@@ -58,10 +63,11 @@ end|Telegram alert with BUY button — nothing is bought until you tap
    - **DOWN** → the two calls just **above** spot (call writers building resistance overhead = bearish confirm). This is the mirror gate added for the PE side. ⚠ Note: this is **not** a validated edge — the PE side lost money in backtest, and call-side OI was rejected on the CE side; it's here as a noise filter, which is why every DOWN alert is flagged **LOW conviction** (see below).
 
    If the 9:30 reading can't be fetched, the check is skipped for that day (fail-open) so a data hiccup doesn't block everything.
-8. **Armed / fire limit** — max **2 fires per direction** per day; after a fire, price must pull back ≥15 pts into the range to re-arm.
-9. **Expiry + option** — pick ITM-1 on the **monthly** (≤15 days to monthly expiry → actionable) or the **weekly** (earlier in the cycle → tracked only); skip the button if spread >5% or premium >₹500.
-10. **Risk sizing** — take 1 lot only if its worst-case stop-loss is ≤ **₹5,000** (premium ≲ ₹256); otherwise skip.
-11. **Monthly loss limit** — if the month's realized loss has hit **₹15,000**, pause until next month.
+8. **Trend filter (UP only, new in V9)** — Nifty (the index itself) must be **above its 15-day average** of daily closes as of yesterday. If the average can't be loaded, no call trade is taken that day (safer to skip). DOWN/put alerts are not affected.
+9. **Armed / fire limit** — max **2 fires per direction** per day; after a fire, price must pull back ≥15 pts into the range to re-arm.
+10. **Expiry + option** — pick ITM-1 on the **monthly** (≤15 trading days to monthly expiry → actionable) or the **weekly** (earlier in the cycle → tracked only); skip the button if spread >5% or premium >₹500.
+11. **Risk sizing** — take 1 lot only if its worst-case stop-loss is ≤ **₹5,000** (premium ≲ ₹256); otherwise skip.
+12. **Monthly loss limit** — if the month's realized loss has hit **₹15,000**, pause until next month.
 
 Because UP breakouts must now clear VAH to fire at all, every UP alert is high-conviction by construction (you'll still see the **★** marker on it). DOWN breakdowns now pass the same shape of gate (VAL + rising call-OI), but because the PE side is not a validated edge every DOWN alert is flagged **⚠ LOW CONVICTION (PE — experimental, paper only)** — surface it, don't bet real money on it.
 
@@ -85,17 +91,17 @@ You do **not** tap to exit — exits are automatic. In live mode, both entry and
 
 The bot chooses the option **expiry** from how many days are left to the **monthly** expiry — and **only the monthly half is yours to trade**.
 
-**Last ~2 weeks of the cycle → MONTHLY (you ACT).**
-When the monthly contract is **15 days or fewer** from expiry, the bot recommends the **monthly** ITM-1 call, tagged **ACTIONABLE** with a BUY button. These are the trades you take. This is the validated DTE-monthly strategy.
+**Last ~3 weeks of the cycle → MONTHLY (you ACT).**
+When the monthly contract is **15 trading days or fewer** from expiry (weekends and NSE holidays don't count — about 3 calendar weeks), the bot recommends the **monthly** ITM-1 call, tagged **ACTIONABLE** with a BUY button. These are the trades you take. This is the validated DTE-monthly strategy.
 
 **Earlier in the cycle → WEEKLY (TRACKING ONLY, you do nothing).**
-When the monthly is **more than 15 days** out, the bot recommends a **weekly** ITM-1 call but tags it **TRACKING ONLY** — **no button**, and it's recorded as a *paper* trade purely to measure how the weekly half performs. **These stay paper even after you go live — never real money.** You ignore them.
+When the monthly is **more than 15 trading days** out, the bot recommends a **weekly** ITM-1 call but tags it **TRACKING ONLY** — **no button**, and it's recorded as a *paper* trade purely to measure how the weekly half performs. **These stay paper even after you go live — never real money.** You ignore them.
 
 Every alert tells you which half you're in:
-- `Expiry: MONTHLY · 4d to expiry — ACTIONABLE` → a real recommendation (trade it if you choose)
-- `Expiry: WEEKLY · monthly 22d out — TRACKING ONLY (no order)` → ignore; it's only being recorded
+- `Expiry: MONTHLY · 4 trading days to expiry — ACTIONABLE` → a real recommendation (trade it if you choose)
+- `Expiry: WEEKLY · monthly 18 trading days out — TRACKING ONLY (no order)` → ignore; it's only being recorded
 
-**In one line:** in the ~2 weeks before each monthly expiry you get real monthly recommendations to act on; the rest of the month the bot quietly paper-tracks weeklies and you sit out. The switch is automatic — the cutoff is `DTE_MONTHLY_MAX` (default **15**) in `config.py`, and `WEEKLY_TRACK_ONLY=True` keeps the weekly half paper-only.
+**In one line:** in the last 15 trading days before each monthly expiry you get real monthly recommendations to act on; the rest of the month the bot quietly paper-tracks weeklies and you sit out. The switch is automatic — the cutoff is `DTE_MONTHLY_MAX` (default **15**) in `config.py`, and `WEEKLY_TRACK_ONLY=True` keeps the weekly half paper-only.
 
 ---
 
@@ -299,6 +305,13 @@ Watching 5-min closes for breakout/breakdown...
 ```
 Your day's range is set. Wider ranges (>80 pts) often mean choppier days — be more selective.
 
+### "Trend filter" (right after "ORB formed", new in V9)
+```
+Trend filter: calls only when Nifty is above its 15-day average (23850).
+Nifty now 23720 — BELOW average, call signals will be skipped unless Nifty climbs back above it.
+```
+Tells you whether call alerts are possible today. If Nifty is below its 15-day average, expect no call alerts — that's the filter working, not a fault. If it says the average couldn't be loaded, the bot retries when a signal appears and skips the call if it still can't.
+
 ### "BREAKOUT (UP) — fire 1/2" — the real signal with a button
 ```
 BREAKOUT (UP) — fire 1/2
@@ -355,14 +368,14 @@ Alerts carry a `★ HIGH CONVICTION` tag and a `VA: POC.. / VAH.. / VAL..` line 
 **Important:** the star does **not** mean "trade bigger" — size is always **one lot**. It's a quality marker, not a sizing signal.
 
 ### "TRACKING ONLY" (weekly, early in the cycle)
-Earlier in the monthly cycle (monthly more than 15 days out) you'll see alerts like:
+Earlier in the monthly cycle (monthly more than 15 trading days out) you'll see alerts like:
 ```
-Expiry: WEEKLY · monthly 22d out — TRACKING ONLY (no order)
+Expiry: WEEKLY · monthly 18 trading days out — TRACKING ONLY (no order)
 ITM-1 CE: NIFTY25JUN24650CE
 LIMIT: ₹138.00 | Qty: 65
 [TRACKING ONLY — weekly journaled as paper, not actionable]
 ```
-There is **no button and nothing to do**. The bot records it as a *paper* trade so the weekly half's performance can be compared later. **These never use real money — not even in LIVE mode.** You act only on **ACTIONABLE** (monthly) alerts. This is normal for roughly the first two weeks after each monthly expiry.
+There is **no button and nothing to do**. The bot records it as a *paper* trade so the weekly half's performance can be compared later. **These never use real money — not even in LIVE mode.** You act only on **ACTIONABLE** (monthly) alerts. This is normal for roughly the first week or so after each monthly expiry.
 
 ### Live fill messages (V5 — only in LIVE mode)
 In LIVE mode the bot confirms your order actually filled before acting. You may see:
@@ -610,7 +623,8 @@ If you're not comfortable with systemd, **stick with `nohup`** — it works fine
 | **V6** | Done | Trailing-stop exit ("let winners run"); `USE_TRAILING_STOP` flag |
 | **V7** | **Live (paper)** | DTE expiry routing (monthly ≤15 DTE actionable / weekly early-cycle paper-tracked) **+ VAH gate + put-side support-OI gate** — the full validated strategy. `DTE_MONTHLY_MAX`, `WEEKLY_TRACK_ONLY`. Paper-validating before live flip |
 | **V8** | **Live (paper)** | DOWN/PE mirror gate: VAL + resistance-call OI rising since 9:30. PE flagged **LOW conviction** (not a validated edge — noise filter + honest flag, paper only) |
-| **Later** | Maybe | Multi-symbol (BankNifty, FinNifty); holiday calendar; web dashboard with live P&L |
+| **V9** | **Live (paper)** | **Trend filter** (UP only when Nifty > 15-day average; `TREND_FILTER_ENABLED`, `TREND_EMA_LENGTH`) **+ DTE counted in trading days** (NSE holidays in `nse_holidays.py` — add each new year's list in December). Backtest last 3y: 1%→10.7%/yr net |
+| **Later** | Maybe | Multi-symbol (BankNifty, FinNifty); web dashboard with live P&L |
 
 ---
 

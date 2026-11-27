@@ -71,6 +71,14 @@ PAPER_TRADE = True
 # effect when PAPER_TRADE is False (LIVE/DRY always require the tap).
 PAPER_AUTO_ENTER = False
 
+# LIVE auto-buy for the validated MONTHLY-UP (CE) edge only. When True AND the
+# bot is LIVE (PAPER_TRADE=False, DRY_RUN=False), a monthly-regime UP signal is
+# BOUGHT automatically (no tap) so it's never missed. Weekly (either side) and
+# monthly PE stay tap-to-enter regardless. Still gated by the monthly loss-limit,
+# the 1-lot risk cap, and at-most-one-open. Keep False for the default tap-only
+# workflow.
+LIVE_AUTO_ENTER = False
+
 # Stop-loss as a fraction of the entry premium. 0.30 = exit if option mid drops
 # 30% below entry (e.g. enter at ₹100, exit at ₹70).
 SL_PCT = 0.30
@@ -144,7 +152,19 @@ MONTHLY_LOSS_LIMIT_INR = 15000
 #   monthly DTE >  DTE_MONTHLY_MAX  → recommend the WEEKLY ITM-1 (early cycle).
 # Backtest support: the DTE-monthly<=15 CE variant led the OOS (2024-26) option
 # family; weekly is kept early-cycle only to TRACK performance.
+# V9: DTE is counted in TRADING SESSIONS (weekends + NSE holidays from
+# nse_holidays.py skipped; expiry day = 0), the same way the backtest counts it.
+# Before V9 it was calendar days, which switched to monthly ~a week too late.
 DTE_MONTHLY_MAX = 15
+
+# ── Trend filter (V9) ─────────────────────────────────────────────────────────
+# UP (call) signals only fire when Nifty spot is ABOVE its TREND_EMA_LENGTH-day
+# EMA of daily closes (as of yesterday's close). Keeps the bot from buying calls
+# in a falling market. Backtest (net of costs, Nov 2023-Nov 2026): CAGR 1.0% ->
+# 10.7%, max drawdown 24.5% -> 7.2%. If the average can't be loaded, NO call
+# trade is taken (fail-closed). DOWN/PE signals are not affected.
+TREND_FILTER_ENABLED = True
+TREND_EMA_LENGTH = 15
 
 # When True, weekly (early-cycle) signals are journaled as PAPER for performance
 # tracking and get NO live BUY button — you act ONLY on the monthly (late-cycle)

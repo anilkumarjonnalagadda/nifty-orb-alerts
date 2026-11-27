@@ -40,6 +40,7 @@ _cfg.ORDER_PRODUCT = "MIS"
 _cfg.DRY_RUN = True
 _cfg.PAPER_TRADE = True
 _cfg.PAPER_AUTO_ENTER = False
+_cfg.LIVE_AUTO_ENTER = False
 _cfg.SL_PCT = 0.30
 _cfg.TARGET_PCT = 0.50
 _cfg.USE_TRAILING_STOP = True
@@ -52,6 +53,8 @@ _cfg.RISK_PER_TRADE_INR = 5000
 _cfg.MAX_LOTS = 1
 _cfg.MONTHLY_LOSS_LIMIT_INR = 15000
 _cfg.DTE_MONTHLY_MAX = 15
+_cfg.TREND_FILTER_ENABLED = True
+_cfg.TREND_EMA_LENGTH = 15
 _cfg.WEEKLY_TRACK_ONLY = True
 _cfg.FILL_CONFIRM_TIMEOUT_SECONDS = 8
 _cfg.FILL_POLL_SECONDS = 1
@@ -77,6 +80,10 @@ from orb_monitor import (  # noqa: E402
     extract_bid_ask,
     itm_option,
     days_to_expiry,
+    trading_sessions_to_expiry,
+    compute_daily_ema,
+    trend_gate_ok,
+    fetch_trend_ema,
     select_trade_plan,
     support_pe_strikes,
     pe_symbol_at_strike,
@@ -644,6 +651,110 @@ class TestSelectTradePlan:
         assert plan["use_monthly"] is False
         assert plan["track_only"] is False
         assert plan["actionable"] is True
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# V9 — DTE in trading sessions (must match the Volrix backtest's DTE)
+# ═══════════════════════════════════════════════════════════════════════════
+
+from nse_holidays import NSE_FO_HOLIDAYS  # noqa: E402
+
+
+class TestTradingSessionsToExpiry:
+
+    # (entry date, monthly expiry, DTE the Volrix engine recorded for that trade
+    # in backtest run b011d6b3). Covers holidays inside the window.
+    @pytest.mark.parametrize("today,expiry,expected", [
+        ((2026, 7, 9), (2026, 7, 28), 13),    # the live bot called this "weekly" (19 cal days)
+        ((2026, 3, 20), (2026, 3, 30), 5),    # skips Ram Navami 03-26
+        ((2026, 4, 6), (2026, 4, 28), 15),    # skips Ambedkar Jayanti 04-14
+        ((2026, 1, 2), (2026, 1, 27), 15),    # skips 01-15 election + 01-26 Republic Day
+        ((2026, 10, 26), (2026, 10, 27), 1),
+        ((2026, 5, 25), (2026, 5, 26), 1),
+    ])
+    def test_matches_backtest_dte(self, today, expiry, expected):
+        got = trading_sessions_to_expiry(
+            datetime(*expiry).date(), datetime(*today).date(), NSE_FO_HOLIDAYS)
+        assert got == expected
+
+    def test_expiry_day_is_zero(self):
+        d = datetime(2026, 7, 28).date()
+        assert trading_sessions_to_expiry(d, d, NSE_FO_HOLIDAYS) == 0
+
+    def test_weekend_skipped_without_holidays(self):
+        # Fri -> next Tue = Mon, Tue = 2 sessions
+        assert trading_sessions_to_expiry(
+            datetime(2026, 7, 28).date(), datetime(2026, 7, 24).date()) == 2
+
+    def test_datetime_expiry_is_normalized(self):
+        assert trading_sessions_to_expiry(
+            datetime(2026, 7, 28, 15, 30), datetime(2026, 7, 24).date()) == 2
+
+    def test_july9_now_routes_monthly(self):
+        dte = trading_sessions_to_expiry(
+            datetime(2026, 7, 28).date(), datetime(2026, 7, 9).date(), NSE_FO_HOLIDAYS)
+        assert select_trade_plan(dte, 15, True)["use_monthly"] is True
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# V9 — Trend filter: previous-day 15-day EMA of Nifty spot closes
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestTrendFilter:
+
+    def test_ema_seeded_with_first_close(self):
+        assert compute_daily_ema([100.0], 15) == 100.0
+
+    def test_ema_recursion(self):
+        # k = 2/16 = 0.125 → 100 + 0.125*(116-100) = 102
+        assert compute_daily_ema([100.0, 116.0], 15) == pytest.approx(102.0)
+
+    def test_ema_skips_bad_values(self):
+        assert compute_daily_ema([None, 0, 100.0, -5], 15) == 100.0
+
+    def test_ema_empty_is_none(self):
+        assert compute_daily_ema([], 15) is None
+
+    def test_ema_tracks_flat_series(self):
+        assert compute_daily_ema([250.0] * 40, 15) == pytest.approx(250.0)
+
+    def test_gate_above_passes(self):
+        assert trend_gate_ok(24100.0, 24000.0) is True
+
+    def test_gate_below_or_equal_blocks(self):
+        assert trend_gate_ok(23900.0, 24000.0) is False
+        assert trend_gate_ok(24000.0, 24000.0) is False
+
+    def test_gate_fails_closed_on_missing(self):
+        assert trend_gate_ok(None, 24000.0) is False
+        assert trend_gate_ok(24100.0, None) is False
+
+    def _bars(self, start, n, close=100.0):
+        tz = pytz.timezone("Asia/Kolkata")
+        return [{"date": tz.localize(datetime.combine(start + timedelta(days=i), dtime(0, 0))),
+                 "close": close + i} for i in range(n)]
+
+    def test_fetch_excludes_today_and_uses_spot_token(self):
+        today = datetime(2026, 11, 27).date()
+        bars = self._bars(today - timedelta(days=30), 30)          # all before today
+        today_bar = self._bars(today, 1, close=99999.0)            # must be ignored
+        kite = MagicMock()
+        kite.historical_data.return_value = bars + today_bar
+        got = fetch_trend_ema(kite, today, 15)
+        assert got == pytest.approx(compute_daily_ema([b["close"] for b in bars], 15))
+        args = kite.historical_data.call_args[0]
+        assert args[0] == 256265 and args[3] == "day"
+
+    def test_fetch_too_few_closes_is_none(self):
+        today = datetime(2026, 11, 27).date()
+        kite = MagicMock()
+        kite.historical_data.return_value = self._bars(today - timedelta(days=10), 10)
+        assert fetch_trend_ema(kite, today, 15) is None
+
+    def test_fetch_error_is_none(self):
+        kite = MagicMock()
+        kite.historical_data.side_effect = Exception("network")
+        assert fetch_trend_ema(kite, datetime(2026, 11, 27).date(), 15) is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════

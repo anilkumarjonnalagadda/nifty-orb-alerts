@@ -10,6 +10,7 @@ import pytz
 import config
 import trades_db
 from kite_auth import get_kite
+from nse_holidays import COVERED_THROUGH_YEAR, NSE_FO_HOLIDAYS
 from telegram_alert import (
     answer_callback,
     build_order_button,
@@ -18,6 +19,10 @@ from telegram_alert import (
 )
 
 IST = pytz.timezone("Asia/Kolkata")
+
+# Kite instrument token for the NIFTY 50 spot index (NSE:NIFTY 50). Used for the
+# daily closes behind the V9 trend filter.
+NIFTY_SPOT_TOKEN = 256265
 
 logger = logging.getLogger("orb")
 
@@ -183,6 +188,67 @@ def days_to_expiry(expiry, today):
     """Whole days from `today` (a date) to `expiry` (a date or datetime)."""
     exp = expiry.date() if isinstance(expiry, datetime) else expiry
     return (exp - today).days
+
+
+def trading_sessions_to_expiry(expiry, today, holidays=frozenset()):
+    """Trading sessions from `today` to `expiry`, with expiry day = 0 (V9).
+
+    Counts weekdays d with today < d <= expiry that are not in `holidays`. This
+    is how the validated Volrix backtest measured DTE; the old calendar-day
+    count (days_to_expiry) made the bot switch to the monthly ~a week later
+    than the backtest (e.g. 2026-07-09: 13 sessions but 19 calendar days).
+    Returns 0 on/after expiry day.
+    """
+    exp = expiry.date() if isinstance(expiry, datetime) else expiry
+    n = 0
+    d = today + timedelta(days=1)
+    while d <= exp:
+        if d.weekday() < 5 and d not in holidays:
+            n += 1
+        d += timedelta(days=1)
+    return n
+
+
+# ── Trend filter (V9) — only buy calls when Nifty is above its 15-day average ──
+
+def compute_daily_ema(closes, length=15):
+    """EMA of daily closes, seeded with the first close (same as the backtest).
+    Skips missing/non-positive values. Returns None if there are no closes."""
+    k = 2.0 / (length + 1)
+    ema = None
+    for c in closes:
+        if c is None or c <= 0:
+            continue
+        ema = c if ema is None else ema + k * (c - ema)
+    return ema
+
+
+def trend_gate_ok(spot, ema):
+    """UP trend gate: Nifty spot must be strictly ABOVE the previous-day daily
+    EMA. False (= no trade) when either value is missing — fail-closed, like the
+    backtest, because this filter is what kept the bot out of falling markets."""
+    return spot is not None and ema is not None and spot > ema
+
+
+def fetch_trend_ema(kite, today, length=15, lookback_days=120):
+    """Daily EMA of NIFTY 50 spot closes from sessions BEFORE `today` (no
+    look-ahead into today's forming candle). Returns None on any failure."""
+    try:
+        start = datetime.combine(today - timedelta(days=lookback_days), dtime(0, 0))
+        end = datetime.combine(today - timedelta(days=1), dtime(23, 59))
+        bars = kite.historical_data(NIFTY_SPOT_TOKEN, start, end, "day")
+    except Exception as e:
+        logger.error("trend EMA fetch failed: %s", e)
+        return None
+    closes = []
+    for b in bars or []:
+        d = b["date"].date() if isinstance(b["date"], datetime) else b["date"]
+        if d < today:
+            closes.append(b["close"])
+    if len(closes) < length:
+        logger.warning("trend EMA: only %d daily closes (need >= %d)", len(closes), length)
+        return None
+    return compute_daily_ema(closes, length)
 
 
 def select_trade_plan(monthly_dte, max_dte, weekly_track_only):
@@ -1027,6 +1093,16 @@ def main():
         f"Waiting for ORB candle to close at 9:30 IST..."
     )
 
+    # V9: DTE counts trading sessions using nse_holidays.py. Warn if this year's
+    # NSE holidays haven't been added yet (DTE could be off by a day near a holiday).
+    if now_ist().year > COVERED_THROUGH_YEAR:
+        logger.warning("NSE holiday list covers only through %d", COVERED_THROUGH_YEAR)
+        send_alert(
+            f"⚠️ NSE holiday list in nse_holidays.py only covers up to {COVERED_THROUGH_YEAR}. "
+            f"Please add {now_ist().year}'s holidays — until then 'days to expiry' may be "
+            f"off by a day around holidays."
+        )
+
     # Pre-ORB token liveness check (~09:10): a token killed by the ~7:30 IST Kite
     # reset still passes the startup profile() check, so re-verify here with time
     # to re-auth before 9:30. (No-op on a mid-day restart — wait_until returns at once.)
@@ -1068,6 +1144,36 @@ def main():
         f"Buffer: {config.BREAKOUT_BUFFER} pts | Re-arm: {config.REARM_BUFFER} pts\n"
         f"Watching 5-min closes for breakout/breakdown..."
     )
+
+    # Trend filter (V9): previous-day 15-day EMA of Nifty spot closes. UP (call)
+    # signals only fire when Nifty spot is above it. Fetched once here; retried
+    # at signal time if this fetch fails.
+    trend_on = getattr(config, "TREND_FILTER_ENABLED", True)
+    trend_len = getattr(config, "TREND_EMA_LENGTH", 15)
+    trend_ema = fetch_trend_ema(kite, now_ist().date(), trend_len) if trend_on else None
+    logger.info("TREND_EMA enabled=%s length=%d ema=%s", trend_on, trend_len, trend_ema)
+    if trend_on:
+        if trend_ema is None:
+            send_alert(
+                f"Trend filter: couldn't load Nifty's {trend_len}-day average yet. "
+                f"Will retry when a call signal appears (no call trade without it)."
+            )
+        else:
+            try:
+                spot_now = kite.ltp(["NSE:NIFTY 50"])["NSE:NIFTY 50"]["last_price"]
+            except Exception:
+                spot_now = None
+            if spot_now is None:
+                where = ""
+            elif spot_now > trend_ema:
+                where = f"\nNifty now {spot_now:.0f} — ABOVE average, call signals allowed."
+            else:
+                where = (f"\nNifty now {spot_now:.0f} — BELOW average, call signals will be "
+                         f"skipped unless Nifty climbs back above it.")
+            send_alert(
+                f"Trend filter: calls only when Nifty is above its {trend_len}-day "
+                f"average ({trend_ema:.0f}).{where}"
+            )
 
     # Put-OI support baseline (V7): snapshot the combined OI of the two OTM puts
     # just below spot ("support" strikes) right after the ORB forms (~09:30:30).
@@ -1223,6 +1329,21 @@ def main():
                     logger.info("SIGNAL_SUPPRESSED dir=UP gate=putOI cur=%s base=%s",
                                 cur_oi, sup_oi_base)
                     continue
+            # Trend gate (V9): Nifty spot must be above the previous-day 15-day
+            # EMA. Fail-CLOSED (no spot or no EMA = no call trade), as in the
+            # backtest. Spot, not futures: futures trade at a premium.
+            if trend_on:
+                if trend_ema is None:
+                    trend_ema = fetch_trend_ema(kite, now.date(), trend_len)
+                try:
+                    trend_spot = kite.ltp(["NSE:NIFTY 50"])["NSE:NIFTY 50"]["last_price"]
+                except Exception as e:
+                    logger.error("trend gate spot fetch failed: %s", e)
+                    trend_spot = None
+                if not trend_gate_ok(trend_spot, trend_ema):
+                    logger.info("SIGNAL_SUPPRESSED dir=UP gate=trend spot=%s ema=%s",
+                                trend_spot, trend_ema)
+                    continue
         else:  # signal == "DOWN"
             # VAL gate: breakdown must close below the value-area low (mirror of
             # the UP VAH gate).
@@ -1246,7 +1367,8 @@ def main():
 
         # DTE routing: weekly (early cycle) vs monthly (<= DTE_MONTHLY_MAX, late
         # cycle). Weekly is paper-tracked only; monthly is the actionable trade.
-        monthly_dte = days_to_expiry(fut["expiry"], now.date())
+        # V9: DTE = TRADING SESSIONS (expiry day 0), matching the backtest.
+        monthly_dte = trading_sessions_to_expiry(fut["expiry"], now.date(), NSE_FO_HOLIDAYS)
         plan = select_trade_plan(
             monthly_dte, config.DTE_MONTHLY_MAX,
             getattr(config, "WEEKLY_TRACK_ONLY", True),
@@ -1295,11 +1417,11 @@ def main():
         sign = "+" if signal == "UP" else "-"
 
         if plan["use_monthly"]:
-            regime_line = f"Expiry: MONTHLY · {monthly_dte}d to expiry — ACTIONABLE"
+            regime_line = f"Expiry: MONTHLY · {monthly_dte} trading days to expiry — ACTIONABLE"
         elif plan["track_only"]:
-            regime_line = f"Expiry: WEEKLY · monthly {monthly_dte}d out — TRACKING ONLY (no order)"
+            regime_line = f"Expiry: WEEKLY · monthly {monthly_dte} trading days out — TRACKING ONLY (no order)"
         else:
-            regime_line = f"Expiry: WEEKLY · monthly {monthly_dte}d out — ACTIONABLE"
+            regime_line = f"Expiry: WEEKLY · monthly {monthly_dte} trading days out — ACTIONABLE"
 
         # Volume-profile conviction tag — reuses the value area computed for the
         # gate above. Both sides reached here already cleared their value-area
@@ -1393,6 +1515,23 @@ def main():
                     enter_position(
                         kite, opt_symbol, limit_price, qty,
                         conn, db_lock, tracker, signal_ctx,
+                    )
+                elif (not effective_paper) and getattr(config, "LIVE_AUTO_ENTER", False) \
+                        and plan["use_monthly"] and signal == "UP":
+                    # LIVE AUTO-BUY: the validated monthly-UP (CE) edge is taken
+                    # automatically so a signal is never missed. Weekly (either
+                    # side) and monthly PE fall through to the tap-to-enter button
+                    # below. 1 lot; the monthly loss-limit and 1-lot risk-cap are
+                    # already gated above; enter_position enforces at-most-one-open
+                    # and dedupes the fill.
+                    send_alert(
+                        body + f"\nLIMIT: ₹{limit_price} | Qty: {qty} "
+                        f"(risk ≤ ₹{config.RISK_PER_TRADE_INR})\n"
+                        f"[AUTO-BUY LIVE — monthly {buy_side} placed automatically]"
+                    )
+                    enter_position(
+                        kite, opt_symbol, limit_price, qty,
+                        conn, db_lock, tracker, signal_ctx, paper=False,
                     )
                 else:
                     payload = encode_order_callback(opt_symbol, limit_price, qty)
